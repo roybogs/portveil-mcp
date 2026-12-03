@@ -6,7 +6,22 @@ import { mkdir, open, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isIP } from "node:net";
 
-export const VERSION = "0.4.3";
+export const VERSION = "0.4.4";
+
+/** How long one API request may take before it's abandoned. */
+export const REQUEST_TIMEOUT_MS = 20_000;
+
+/** The API base URL, refusing plain http (the token would travel unencrypted) except to this machine. */
+export function checkApiBase(raw: string): string {
+  const base = raw.trim().replace(/\/+$/, "");
+  let url: URL;
+  try { url = new URL(base); } catch { throw new PortveilError(`PORTVEIL_API isn't a valid URL: ${raw}`); }
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && local)) {
+    throw new PortveilError("PORTVEIL_API must start with https:// so the API token is never sent unencrypted.");
+  }
+  return base;
+}
 
 export interface Device {
   device_id: string;
@@ -62,6 +77,8 @@ export interface Server {
   timezone?: string;
   locale?: string;
   accept_language?: string;
+  /** Resolvers on the exit itself, reached through the tunnel. */
+  dns?: string[];
 }
 
 /** What the API returns for a newly registered device. */
@@ -79,6 +96,25 @@ export function wgKeypair(): { priv: string; pub: string } {
   return { priv: raw(privateKey.export({ format: "der", type: "pkcs8" })), pub: raw(publicKey.export({ format: "der", type: "spki" })) };
 }
 
+export const DEFAULT_DNS = ["1.1.1.1", "9.9.9.9"];
+
+/** A private IPv4 address (10/8, 172.16/12, 192.168/16, 100.64/10), nothing else. */
+export function isPrivateIPv4(ip: string): boolean {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return false;
+  const o = m.slice(1).map(Number);
+  if (o.some((n, i) => n > 255 || String(n) !== m[i + 1])) return false;
+  return o[0] === 10 || (o[0] === 172 && o[1] >= 16 && o[1] <= 31) || (o[0] === 192 && o[1] === 168) ||
+    (o[0] === 100 && o[1] >= 64 && o[1] <= 127);
+}
+
+/** The exit's own resolvers when the API names valid ones, otherwise the public defaults. */
+export function exitDns(s: Server): string[] {
+  const d = s.dns;
+  return Array.isArray(d) && d.length >= 1 && d.length <= 2 && d.every((x) => typeof x === "string" && isPrivateIPv4(x))
+    ? d : DEFAULT_DNS;
+}
+
 /** The WireGuard app tunnel file for one exit, the same as the setup page makes. */
 export function wgConfig(priv: string, address: string, s: Required<Server>): string {
   const validKey = (key: string) => typeof key === "string" && Buffer.from(key, "base64").length === 32 && Buffer.from(key, "base64").toString("base64") === key;
@@ -94,7 +130,7 @@ export function wgConfig(priv: string, address: string, s: Required<Server>): st
     throw new PortveilError("Invalid endpoint host in tunnel export.");
   }
   const endpoint = isIP(host) === 6 ? `[${host}]` : host;
-  return `[Interface]\nPrivateKey = ${priv}\nAddress = ${parts[0]}/32\nDNS = 1.1.1.1, 9.9.9.9\nMTU = 1420\n\n` +
+  return `[Interface]\nPrivateKey = ${priv}\nAddress = ${parts[0]}/32\nDNS = ${exitDns(s).join(", ")}\nMTU = 1420\n\n` +
     `[Peer]\nPublicKey = ${s.pubkey}\nEndpoint = ${endpoint}:${s.endpoint_port}\n` +
     `AllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n`;
 }
@@ -267,7 +303,7 @@ export class Portveil {
     try { res = await this.doFetch(this.o.apiBase + path, {
       method,
       redirect: "error",  // never forward a bearer token to a redirect target
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),  // a hung connection must not hang the tool call
       headers: {
         Authorization: `Bearer ${this.o.token}`,
         "Content-Type": "application/json",
@@ -275,7 +311,8 @@ export class Portveil {
         "User-Agent": `portveil-mcp/${VERSION} (+https://portveil.com)`,
       },
       body: body === undefined ? undefined : JSON.stringify(body),
-    }); } catch {
+    }); } catch (e) {
+      if ((e as Error)?.name === "TimeoutError") throw new PortveilError(`Portveil didn't answer within ${REQUEST_TIMEOUT_MS / 1000} s. The request was not retried; check device/activity state before repeating an action.`);
       throw new PortveilError("Can't reach Portveil securely. The request was not retried; check device/activity state before repeating an action.");
     }
     let text: string;

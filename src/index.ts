@@ -11,10 +11,11 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
-  Portveil, PortveilError, VERSION, agentSetup, describeDevice, isWaiting, localHint, locationLabel, nextLocation, resolveDevice, resolveLocation,
+  Portveil, PortveilError, VERSION, agentSetup, checkApiBase, describeDevice, isWaiting, localHint, locationLabel, nextLocation, resolveDevice, resolveLocation,
 } from "./portveil.js";
 
 const accountId = process.env.PORTVEIL_ACCOUNT_ID?.trim() ?? "";
@@ -27,7 +28,13 @@ if (token.startsWith("cla_")) {
   console.error("portveil-mcp: warning: that's your account key. Create a scoped API token in the dashboard instead, so an assistant never holds full access.");
 }
 
-const apiBase = (process.env.PORTVEIL_API || "https://api.portveil.com").replace(/\/+$/, "");
+let apiBase: string;
+try {
+  apiBase = checkApiBase(process.env.PORTVEIL_API || "https://api.portveil.com");
+} catch (e) {
+  console.error(`portveil-mcp: ${(e as Error).message}`);
+  process.exit(1);
+}
 const pv = new Portveil({ apiBase, accountId, token });
 const server = new McpServer({ name: "portveil", version: VERSION });
 

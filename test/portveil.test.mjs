@@ -7,7 +7,7 @@ import { mkdtemp, readFile, stat, cp, rm, mkdir, writeFile, symlink } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPrivateKey, createPublicKey } from "node:crypto";
-import { wgKeypair, wgConfig, agentSetup, Portveil, resolveDevice, resolveLocation, nextLocation, PortveilError, describeDevice, isProtectedDevice, localHint, clockNote } from "../dist/portveil.js";
+import { wgKeypair, wgConfig, agentSetup, checkApiBase, exitDns, Portveil, resolveDevice, resolveLocation, nextLocation, PortveilError, describeDevice, isProtectedDevice, localHint, clockNote } from "../dist/portveil.js";
 
 const SERVERS = [
   { id: "srv-us-1", name: "US West", region: "us" },
@@ -233,6 +233,14 @@ test("agent setup commands quote the name and verify the download", () => {
   assert.match(cmd, /pipefail/);
   assert.match(cmd, /sha256sum -c -\) &&/);
   assert.doesNotMatch(agentSetup("https://api.portveil.com", "acct_0123456789abcdef", "x", false), /split-tunnel/);
+});
+
+test("the API address must be https, except on this machine", () => {
+  assert.equal(checkApiBase("https://api.portveil.com/"), "https://api.portveil.com");
+  assert.equal(checkApiBase("http://127.0.0.1:8080"), "http://127.0.0.1:8080");
+  assert.throws(() => checkApiBase("http://api.portveil.com"), /https/);
+  assert.throws(() => checkApiBase("not a url"), /valid URL/);
+  assert.match(agentSetup("https://x.example/a b", "acct_0123456789abcdef", "n", false), /--control 'https:\/\/x\.example\/a b'/);
 });
 
 test("add_device saves private tunnel files for apps and gives Linux the setup commands", async () => {
@@ -484,4 +492,14 @@ test("device presentation ages its original API receipt, not an unrelated later 
     fetch: async () => new Response(JSON.stringify({ devices: [dev({ observed_at_ms: now + 99_000 })] })) });
   const [received] = await pv.devices();
   assert.ok(Math.abs(received.observed_at_ms - Date.now()) < 1000, "client overwrites any server-supplied receipt");
+});
+
+test("tunnel files use the exit's own private DNS only when valid", () => {
+  const k = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+  const s = { id: "x", name: "x", region: "x", endpoint_host: "1.2.3.4", endpoint_port: 51820, pubkey: k, timezone: "", locale: "", accept_language: "" };
+  assert.match(wgConfig(k, "10.9.0.7/24", { ...s, dns: ["10.9.0.1"] }), /DNS = 10\.9\.0\.1\n/);
+  assert.match(wgConfig(k, "10.9.0.7/24", s), /DNS = 1\.1\.1\.1, 9\.9\.9\.9\n/);
+  for (const bad of [["8.8.8.8"], ["10.9.0.1\n[Peer]"], [], ["10.0.0.1", "10.0.0.2", "10.0.0.3"], ["010.0.0.1"]]) {
+    assert.deepEqual(exitDns({ ...s, dns: bad }), ["1.1.1.1", "9.9.9.9"]);
+  }
 });
